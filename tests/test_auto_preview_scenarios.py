@@ -51,6 +51,9 @@ class FakeFarm:
         self.submit_gate: Optional[asyncio.Event] = None
         self.submit_started = asyncio.Event()
         self.fail_submissions = 0
+        # The bot is stopped mid-submission: before Deadline took the preview
+        # ("before"), or after it did but before the bot heard back ("after").
+        self.crash: Optional[str] = None
         self._next = 0
 
     # -- renders ---------------------------------------------------------
@@ -95,6 +98,8 @@ class FakeFarm:
         self.submit_started.set()
         if self.submit_gate is not None:
             await self.submit_gate.wait()
+        if self.crash == "before":
+            raise asyncio.CancelledError
         if self.fail_submissions:
             self.fail_submissions -= 1
             return False
@@ -121,6 +126,8 @@ class FakeFarm:
         self.submissions.append(
             {"id": preview_id, "source": job_id, "presubmit": waiting_for_render}
         )
+        if self.crash == "after":
+            raise asyncio.CancelledError
         runtime.track_preview_job(preview_id, telegram_user_id, job_id)
         return True
 
@@ -347,6 +354,111 @@ class PresubmitScenarios(AutoPreviewScenarioBase):
         await self.requeue_event()
         await self.scan()
         self.assertSubmissions(1)
+
+
+class RestartMidSubmissionScenarios(AutoPreviewScenarioBase):
+    """A deploy restarts the bot while a presubmit is on its way to Deadline."""
+
+    async def _crash_during_presubmit(self, when: str) -> None:
+        self.farm.render(1, rendering=2)
+        self.farm.submit_gate = asyncio.Event()
+        await self.scan()
+        await self.farm.submit_started.wait()
+        self.farm.crash = when
+        self.farm.submit_gate.set()
+        await self._settle()
+        self.restart()
+        self.farm.crash = None
+        self.farm.submit_gate = None
+
+    async def test_lost_submission_is_made_again_while_rendering(self) -> None:
+        await self._crash_during_presubmit("before")
+        self.assertSubmissions(0)
+        await self.scan()
+        await self.scan()
+        self.assertSubmissions(1)
+        self.farm.render(3, completed=10, date_comp=_stamp(5))
+        await self.scan()
+        self.assertSubmissions(1)
+
+    async def test_lost_submission_is_made_up_at_completion(self) -> None:
+        await self._crash_during_presubmit("before")
+        self.farm.render(3, completed=10, date_comp=_stamp(5))
+        await self.scan()
+        await self.scan()
+        self.assertSubmissions(1)
+
+    async def test_submission_deadline_took_is_not_doubled(self) -> None:
+        await self._crash_during_presubmit("after")
+        self.assertSubmissions(1)
+        await self.scan()
+        self.farm.render(3, completed=10, date_comp=_stamp(5))
+        await self.scan()
+        self.farm.set_preview("preview-1", Stat=1)
+        await self.scan()
+        self.assertSubmissions(1)
+
+
+class FailedPreviewNoticeScenarios(AutoPreviewScenarioBase):
+    """A failed preview the farm would not delete stays in the job list."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.failed = {
+            "_id": "preview-9",
+            "Stat": 4,
+            "Props": {
+                "Name": "Shot v01 - Preview",
+                "ExDic": {
+                    "PreviewJob": "1",
+                    "PreviewSource": RENDER,
+                    "PreviewTelegram": str(USER),
+                },
+            },
+        }
+        self.notices = 0
+        self.delete_results = [False, False, True]
+        self.deletes = 0
+
+        async def _notify(*args, **kwargs):
+            self.notices += 1
+            return USER
+
+        async def _delete(*args, **kwargs):
+            self.deletes += 1
+            return self.delete_results.pop(0) if self.delete_results else True
+
+        async def _job_info(*args, **kwargs):
+            return dict(self.failed)
+
+        for patcher in (
+            mock.patch.object(job_watcher, "_notify_preview_job_failure", new=_notify),
+            mock.patch("app.services.deadline.delete_job", new=_delete),
+            mock.patch("app.services.deadline.get_job_info_direct", new=_job_info),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def watch(self) -> None:
+        await job_watcher._process_active_preview_job("preview-9", self.user())
+
+    async def test_reported_once_across_restarts(self) -> None:
+        await self.watch()
+        await self.watch()
+        self.restart()
+        await self.watch()
+        self.restart()
+        await self.watch()
+        self.assertEqual(self.notices, 1)
+
+    async def test_deleting_it_is_tried_again_quietly(self) -> None:
+        await self.watch()  # the failure handler's own delete is mocked away
+        self.restart()
+        await self.watch()
+        self.restart()
+        await self.watch()
+        self.assertEqual(self.deletes, 2)
+        self.assertEqual(self.notices, 1)
 
 
 class HeldManualPreviewScenarios(AutoPreviewScenarioBase):
