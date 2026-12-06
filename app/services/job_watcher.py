@@ -1108,6 +1108,51 @@ async def _handle_missing_preview_job(preview_job_id: str, user: _WatcherUser) -
     await _unregister_auto_preview_history(user.telegram_user_id, source_job_id)
 
 
+async def _failure_already_reported(preview_job_id: str) -> bool:
+    conn = get_db_connection()
+    if conn is None:
+        return False
+    try:
+        async with conn.execute(
+            "SELECT 1 FROM preview_failure_notices WHERE preview_job_id = ?",
+            (preview_job_id,),
+        ) as cursor:
+            return await cursor.fetchone() is not None
+    except Exception as exc:
+        logger.warning("Watcher: could not read failure notice of %s: %s", preview_job_id, exc)
+        return False
+
+
+async def _record_failure_reported(preview_job_id: str, telegram_user_id: int) -> None:
+    conn = get_db_connection()
+    if conn is None:
+        return
+    try:
+        await conn.execute(
+            """
+            INSERT OR REPLACE INTO preview_failure_notices
+                (preview_job_id, telegram_user_id, notified_at)
+            VALUES (?, ?, ?)
+            """,
+            (preview_job_id, telegram_user_id, int(time.time())),
+        )
+        await conn.commit()
+    except Exception as exc:
+        logger.warning("Watcher: could not record failure notice of %s: %s", preview_job_id, exc)
+
+
+async def _delete_reported_failure(preview_job_id: str, user: _WatcherUser) -> None:
+    from app.services.deadline import delete_job
+
+    try:
+        deleted = await delete_job(user.login, user.password, preview_job_id)
+    except Exception as exc:
+        logger.warning("Watcher: still cannot delete failed preview %s: %s", preview_job_id, exc)
+        return
+    if deleted:
+        logger.info("Watcher: failed preview %s deleted on a later try", preview_job_id)
+
+
 async def _process_active_preview_job(
     preview_job_id: str,
     user: _WatcherUser,
@@ -1147,6 +1192,12 @@ async def _process_active_preview_job(
     if stat == 4:
         if notified_key in notified_jobs:
             return
+        if await _failure_already_reported(preview_job_id):
+            # Reported before a restart, or over an hour ago: the job is still
+            # here only because deleting it failed. Try that again, quietly.
+            notified_jobs.add(notified_key)
+            await _delete_reported_failure(preview_job_id, user)
+            return
         notified_user_id = await _notify_preview_job_failure(
             user.telegram_user_id,
             job,
@@ -1156,6 +1207,7 @@ async def _process_active_preview_job(
         )
         resolved_user_id = notified_user_id or target_user
         notified_jobs.add((preview_job_id, resolved_user_id))
+        await _record_failure_reported(preview_job_id, resolved_user_id)
         return
 
     if stat != 3 or not _is_recently_completed(job, props):

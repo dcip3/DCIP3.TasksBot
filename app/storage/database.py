@@ -155,6 +155,19 @@ async def init_db():
         """
     )
 
+    # Failed previews the user has been told about. Kept on disk because a
+    # failed preview the farm would not delete was reported again after every
+    # restart - every deploy.
+    await tasks_db_conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS preview_failure_notices (
+            preview_job_id TEXT PRIMARY KEY,
+            telegram_user_id INTEGER NOT NULL,
+            notified_at INTEGER NOT NULL
+        )
+        """
+    )
+
     # Create indexes for better performance
     await tasks_db_conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_user_sessions_telegram_id
@@ -201,6 +214,15 @@ async def init_db():
         await tasks_db_conn.commit()
     except Exception as cleanup_error:
         logger.warning("Failed to cleanup stale auto_preview_history rows: %s", cleanup_error)
+
+    try:
+        await tasks_db_conn.execute(
+            "DELETE FROM preview_failure_notices WHERE notified_at < ?",
+            (int(time.time()) - (14 * 24 * 60 * 60),),
+        )
+        await tasks_db_conn.commit()
+    except Exception as cleanup_error:
+        logger.warning("Failed to cleanup old preview failure notices: %s", cleanup_error)
 
     await tasks_db_conn.commit()
     logger.info("Database initialized successfully")
