@@ -751,6 +751,18 @@ async def drop_preview_upload_token(token: str) -> None:
     await _token_store.drop(token)
 
 
+async def drop_preview_upload_for_job(preview_job_id: str) -> int:
+    """Withdraw a cancelled preview's upload, so a late video is refused."""
+    dropped = 0
+    while dropped < 10:
+        state = await _token_store.get_by_preview_job(preview_job_id)
+        if state is None:
+            break
+        await _token_store.drop(state.token)
+        dropped += 1
+    return dropped
+
+
 async def cleanup_preview_upload_tokens() -> None:
     await _token_store.cleanup()
 
@@ -1057,13 +1069,22 @@ async def _deliver_received_upload(token: str) -> None:
     if state is None:
         return
 
+    payload = state.payload
     temp_path = _resolve_upload_temp_path(state)
     if temp_path is None:
+        if (
+            payload.preview_job_id
+            and (payload.preview_job_id, payload.telegram_user_id) in notified_jobs
+        ):
+            # Sent already; the record of it is what failed last time.
+            await _record_delivered(token, payload)
+            return
         await _token_store.mark_delivery_failed(token, "Uploaded preview file is missing")
+        await _notify_if_exhausted(token)
         return
 
     try:
-        await _deliver_preview(state.payload, temp_path)
+        await _deliver_preview(payload, temp_path)
     except Exception as exc:
         logger.error(
             "Failed to deliver preview upload %s: %s",
@@ -1071,21 +1092,55 @@ async def _deliver_received_upload(token: str) -> None:
             _redact_token(exc, token),
         )
         await _token_store.mark_delivery_failed(token, str(exc))
-        failed_state = await _token_store.get_state(token)
-        if failed_state and failed_state.attempts_exhausted:
-            await _notify_delivery_exhausted(failed_state)
+        await _notify_if_exhausted(token)
         return
 
-    preview_job_id = state.payload.preview_job_id
-    if preview_job_id:
-        await _token_store.mark_delivered(token)
-        finish_delivered_preview(token, state.payload.telegram_user_id, preview_job_id)
-    else:
-        await _token_store.consume_claimed(token)
+    await _record_delivered(token, payload)
+
+
+async def _notify_if_exhausted(token: str) -> None:
+    failed_state = await _token_store.get_state(token)
+    if failed_state and failed_state.attempts_exhausted:
+        await _notify_delivery_exhausted(failed_state)
+
+
+async def _record_delivered(token: str, payload: PreviewUploadPayload) -> None:
+    """Note that the video is in the chat; an error here is not a failed send.
+
+    It used to be one: a locked database after the video went out left the
+    upload "delivering", its file already removed, and every retry failed on
+    the missing file - silently, with the preview job left on the farm.
+    """
+    preview_job_id = payload.preview_job_id
+    if not preview_job_id:
+        with contextlib.suppress(Exception):
+            await _token_store.consume_claimed(token)
+        return
+    for attempt in range(3):
+        try:
+            await _token_store.mark_delivered(token)
+            break
+        except Exception as exc:
+            logger.warning(
+                "Could not record delivered preview %s (attempt %s): %s",
+                _token_hint(token),
+                attempt + 1,
+                _redact_token(exc, token),
+            )
+            await asyncio.sleep(0.5 * (attempt + 1))
+    # Deletes the job, then the token; also when the record above failed.
+    finish_delivered_preview(token, payload.telegram_user_id, preview_job_id)
 
 
 async def _notify_delivery_exhausted(state: PreviewUploadState) -> None:
     payload = state.payload
+    if payload.preview_job_id:
+        notified_key = (payload.preview_job_id, payload.telegram_user_id)
+        if notified_key in notified_jobs:
+            return
+        # Before the first await: the watcher, finding the job finished in the
+        # meantime, would report the same failure a second time.
+        notified_jobs.add(notified_key)
     safe_name = html.escape(payload.job_name or "Preview")
     path_hint = payload.expected_render_path or payload.expected_dropbox_path or payload.expected_local_path
     display_path = normalize_preview_path(path_hint) or path_hint or "unknown path"

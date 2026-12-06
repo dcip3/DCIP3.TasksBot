@@ -787,6 +787,18 @@ async def preview_job_cancel_callback(callback_query: CallbackQuery) -> None:
     try:
         success = await delete_job_by_user_id(callback_query.from_user.id, preview_job_id)
         if success:
+            # A worker already past its render would still post the video,
+            # and it came through after "cancelled".
+            try:
+                from app.core.preview_upload import drop_preview_upload_for_job
+
+                await drop_preview_upload_for_job(preview_job_id)
+            except Exception as drop_error:
+                logger.warning(
+                    "Could not withdraw the upload of cancelled preview %s: %s",
+                    preview_job_id,
+                    drop_error,
+                )
             stored_message = pop_preview_message(preview_job_id)
             if stored_message and callback_query.message:
                 stored_chat_id, stored_message_id = stored_message
