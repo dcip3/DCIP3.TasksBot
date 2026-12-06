@@ -40,6 +40,14 @@ async def on_startup(bot) -> None:
     await init_db()
     logger.info("Database initialized")
 
+    # Before uploads are taken: a delivery replaces the progress message it
+    # finds here, including one written before this restart.
+    from app.services.preview.state import preview_state
+
+    restored = preview_state.message_registry.attach(settings.sqlite_db_path)
+    if restored:
+        logger.info("Restored %s preview progress message(s)", restored)
+
     from app.core.preview_upload import recover_preview_uploads, start_preview_upload_server
 
     await start_preview_upload_server()
