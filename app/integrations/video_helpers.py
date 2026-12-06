@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import time
 import os
 import logging
 import contextlib
@@ -24,6 +25,9 @@ def get_file_size_mb(file_path: Path) -> float:
         float: File size in MB
     """
     return file_path.stat().st_size / (1024 * 1024)
+
+_COMPRESSION_BUDGET_SECONDS = 15 * 60
+
 
 def compress_video_if_needed(video_path: Path, max_size_mb: float = 45.0) -> Path:
     """
@@ -51,6 +55,16 @@ def compress_video_if_needed(video_path: Path, max_size_mb: float = 45.0) -> Pat
         target_size_bytes = max_size_mb * 1024 * 1024 * 0.92
         target_bitrate = int((target_size_bytes * 8) / duration / 1000)
     ffmpeg_bin = settings.ffmpeg_path or "ffmpeg"
+    # Up to ten ffmpeg runs, each unbounded: one stuck run held the delivery,
+    # and the user heard nothing. Past the budget the original is kept and
+    # the caller sends its "too large, download it" message.
+    give_up_at = time.monotonic() + _COMPRESSION_BUDGET_SECONDS
+
+    def _remaining() -> float:
+        left = give_up_at - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired("ffmpeg", _COMPRESSION_BUDGET_SECONDS)
+        return left
 
     def _run_two_pass(
         output_path: Path,
@@ -71,8 +85,8 @@ def compress_video_if_needed(video_path: Path, max_size_mb: float = 45.0) -> Pat
         passlog_arg = str(passlogfile)
         cmd_pass1 = base_cmd + ["-pass", "1", "-passlogfile", passlog_arg, "-f", "mp4", os.devnull]
         cmd_pass2 = base_cmd + ["-pass", "2", "-passlogfile", passlog_arg, str(output_path)]
-        subprocess.run(cmd_pass1, check=True, capture_output=True)
-        subprocess.run(cmd_pass2, check=True, capture_output=True)
+        subprocess.run(cmd_pass1, check=True, capture_output=True, timeout=_remaining())
+        subprocess.run(cmd_pass2, check=True, capture_output=True, timeout=_remaining())
         return output_path
 
     def _run_crf(
@@ -90,7 +104,7 @@ def compress_video_if_needed(video_path: Path, max_size_mb: float = 45.0) -> Pat
             "-an",
             str(output_path),
         ]
-        subprocess.run(cmd, check=True, capture_output=True)
+        subprocess.run(cmd, check=True, capture_output=True, timeout=_remaining())
         return output_path
 
     compressed_path = video_path.parent / f"{video_path.stem}_compressed.mp4"
