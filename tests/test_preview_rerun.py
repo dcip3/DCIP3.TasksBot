@@ -55,12 +55,14 @@ class _DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         settings.sqlite_db_path = str(Path(self._tmp.name) / "test.db")
         await database.init_db()
         auto_preview_jobs.clear()
+        job_watcher._presubmits_in_flight.clear()
 
     async def asyncTearDown(self) -> None:
         await database.close_db()
         settings.sqlite_db_path = self._old_path
         self._tmp.cleanup()
         auto_preview_jobs.clear()
+        job_watcher._presubmits_in_flight.clear()
 
     async def _rows(self) -> list:
         conn = database.get_db_connection()
@@ -158,7 +160,7 @@ class NewRunClaimTests(_DatabaseTestCase):
             await job_watcher._claim_new_run(USER, JOB), job_watcher._CLAIM_NEW
         )
         rows = await self._rows()
-        self.assertEqual(rows[0][2], job_watcher._RUN_ARMED)
+        self.assertEqual(rows[0][2], job_watcher._RUN_SUBMITTING)
         self.assertEqual(rows[0][3], "")
 
 
@@ -294,13 +296,19 @@ class ScanTests(_DatabaseTestCase):
         async def _noop(*args, **kwargs) -> None:
             return None
 
+        async def _presubmit(telegram_user_id, job_id, *args, **kwargs) -> None:
+            # What a submission Deadline accepts leaves behind.
+            presubmitted.append((telegram_user_id, job_id, *args))
+            await job_watcher._mark_run_armed(telegram_user_id, job_id)
+            job_watcher._presubmits_in_flight.discard((job_id, telegram_user_id))
+
         with mock.patch(
             "app.services.deadline.get_jobs_by_credentials",
             new=mock.AsyncMock(return_value=jobs),
         ), mock.patch.object(
             job_watcher,
             "_run_auto_preview_presubmit",
-            new=lambda *args, **kwargs: (presubmitted.append(args), _noop())[1],
+            new=_presubmit,
         ), mock.patch.object(
             job_watcher,
             "_run_auto_preview_for_job",
@@ -312,7 +320,8 @@ class ScanTests(_DatabaseTestCase):
         ):
             await job_watcher._scan_auto_preview_candidates([self._user()])
             # The scan fires the preview flows as background tasks.
-            await job_watcher.asyncio.sleep(0)
+            for _ in range(10):
+                await job_watcher.asyncio.sleep(0)
         return presubmitted, completed
 
     async def test_a_running_render_gets_one_preview_queued(self) -> None:

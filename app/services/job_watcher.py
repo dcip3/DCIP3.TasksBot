@@ -1203,7 +1203,9 @@ async def _process_active_previews_parallel(
 
 
 # What a history row says about the render run it stands for: its preview is
-# queued ("armed"), or that run has been handled ("delivered").
+# on its way to Deadline ("submitting"), queued there ("armed"), or that run
+# has been handled ("delivered").
+_RUN_SUBMITTING = "submitting"
 _RUN_ARMED = "armed"
 _RUN_DELIVERED = "delivered"
 
@@ -1247,6 +1249,50 @@ async def _write_auto_preview_run(
     await conn.commit()
 
 
+def _run_state(row: tuple) -> str:
+    return str(row[0] or "").strip().lower()
+
+
+def _is_orphaned_submission(row: tuple, telegram_user_id: int, job_id: str) -> bool:
+    """A run marked as being submitted that no submission is working on.
+
+    The bot was stopped - a deploy, say - between claiming the run and Deadline
+    accepting its preview. "Armed" used to be written before submitting, so
+    such a run counted as covered and never got a preview at all. Should
+    Deadline have taken the preview after all, it is on the farm, and the
+    live-preview checks of the scan find it before this matters.
+    """
+    return (
+        _run_state(row) == _RUN_SUBMITTING
+        and (job_id, telegram_user_id) not in _presubmits_in_flight
+    )
+
+
+async def _mark_run_armed(telegram_user_id: int, job_id: str) -> None:
+    """Deadline took the preview: the run is covered from now on.
+
+    Only a run still being submitted moves on. A completion seen meanwhile has
+    recorded itself as handled, and a requeue has dropped the row; writing
+    "armed" over either would hold back the next run's preview.
+    """
+    conn = get_db_connection()
+    if conn is None:
+        return
+    try:
+        await conn.execute(
+            """
+            UPDATE auto_preview_history SET run_state = ?
+            WHERE telegram_user_id = ? AND job_id = ? AND run_state = ?
+            """,
+            (_RUN_ARMED, telegram_user_id, job_id, _RUN_SUBMITTING),
+        )
+        await conn.commit()
+    except Exception as exc:
+        logger.warning(
+            "Watcher: could not mark the preview of %s as queued: %s", job_id, exc
+        )
+
+
 async def _claim_completed_run(
     telegram_user_id: int, job_id: str, completed_at: str
 ) -> str:
@@ -1272,6 +1318,18 @@ async def _claim_completed_run(
             return _CLAIM_NEW
 
         known = str(row[1] or "").strip()
+        if _is_orphaned_submission(row, telegram_user_id, job_id):
+            # Its preview never reached Deadline (see _claim_new_run), so
+            # nothing covers this completion yet.
+            logger.warning(
+                "Watcher: preview of %s was cut off while being submitted; "
+                "previewing its completion instead",
+                job_id,
+            )
+            await _write_auto_preview_run(
+                conn, telegram_user_id, job_id, _RUN_DELIVERED, stamp
+            )
+            return _CLAIM_NEW
         if not known:
             # Either a preview is already on its way for this run, or the row
             # predates run tracking. Adopt this completion as the one it
@@ -1310,9 +1368,23 @@ async def _claim_new_run(telegram_user_id: int, job_id: str) -> str:
 
     try:
         row = await _read_auto_preview_run(conn, telegram_user_id, job_id)
-        if row is not None and str(row[0] or "").strip().lower() == _RUN_ARMED:
-            return _CLAIM_KNOWN
-        await _write_auto_preview_run(conn, telegram_user_id, job_id, _RUN_ARMED, "")
+        if row is not None:
+            state = _run_state(row)
+            if state == _RUN_ARMED:
+                return _CLAIM_KNOWN
+            if state == _RUN_SUBMITTING:
+                if not _is_orphaned_submission(row, telegram_user_id, job_id):
+                    return _CLAIM_KNOWN
+                logger.warning(
+                    "Watcher: preview of %s was cut off while being submitted; "
+                    "submitting it again",
+                    job_id,
+                )
+        await _write_auto_preview_run(
+            conn, telegram_user_id, job_id, _RUN_SUBMITTING, ""
+        )
+        # From here until the submission returns, this run is in flight.
+        _presubmits_in_flight.add((job_id, telegram_user_id))
         return _CLAIM_NEW
     except Exception as exc:
         logger.warning(
@@ -1465,14 +1537,18 @@ async def _run_auto_preview_presubmit(
     except Exception as exc:
         logger.error("Auto preview presubmission failed for job %s: %s", job_id, exc)
         submitted = False
+    # The record is settled before the run stops counting as in flight, so a
+    # scan in between never takes it for one cut off by a restart.
+    try:
+        if submitted:
+            await _mark_run_armed(telegram_user_id, job_id)
+        else:
+            # Fall back to the completion-time flow: clear the dedupe records
+            # so the regular scan picks this job up once it completes.
+            auto_preview_jobs.remove((job_id, telegram_user_id))
+            await _unregister_auto_preview_history(telegram_user_id, job_id)
     finally:
         _presubmits_in_flight.discard(in_flight_key)
-
-    if not submitted:
-        # Fall back to the completion-time flow: clear the dedupe records so the
-        # regular scan picks this job up once it completes.
-        auto_preview_jobs.remove((job_id, telegram_user_id))
-        await _unregister_auto_preview_history(telegram_user_id, job_id)
 
 
 def _is_presubmitted_preview(props: dict) -> bool:
@@ -2040,6 +2116,7 @@ async def _scan_auto_preview_candidates(users: list[_WatcherUser]) -> int:
                         if claim == _CLAIM_UNKNOWN and auto_key in auto_preview_jobs:
                             continue
                         auto_preview_jobs.add(auto_key)
+                        _presubmits_in_flight.add(auto_key)
                         job_name = str(props.get("Name") or "").split("/")[-1] or job_id
                         asyncio.create_task(
                             _run_auto_preview_presubmit(
