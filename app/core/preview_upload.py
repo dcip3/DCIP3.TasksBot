@@ -905,6 +905,16 @@ def _resolve_upload_temp_path(state: PreviewUploadState) -> Optional[Path]:
     return None
 
 
+def is_delivery_in_progress(token: str) -> bool:
+    """Whether this process is sending the uploaded preview right now.
+
+    That delivery edits and then deletes the preview's message itself, so
+    nobody else should write to the chat about it meanwhile.
+    """
+    task = _delivery_tasks.get(token)
+    return task is not None and not task.done()
+
+
 def _start_delivery_task(token: str) -> bool:
     existing = _delivery_tasks.get(token)
     if existing and not existing.done():

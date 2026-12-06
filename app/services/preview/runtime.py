@@ -253,6 +253,10 @@ async def _edit_preview_waiting_for_upload(
     target_user_id: int,
     job_name: str,
 ) -> None:
+    from app.services.job_state import notified_jobs
+
+    if (job_id, target_user_id) in notified_jobs:
+        return
     stop_preview_animation(job_id)
     message_text = (
         f"⏳ Preview for {job_name} finished. Waiting for worker upload to arrive..."
@@ -279,6 +283,9 @@ async def _edit_preview_waiting_for_upload(
                 edit_error,
             )
     if job_id in preview_upload_wait_notice_jobs:
+        return
+    if (job_id, target_user_id) in notified_jobs:
+        # The video went out while the edit was failing on its deleted message.
         return
     await bot.send_message(target_user_id, message_text)
     preview_upload_wait_notice_jobs.add(job_id)
@@ -347,6 +354,17 @@ async def _notify_preview_job_completion(
                     upload_state.expires_at,
                 )
                 attempts_exhausted = upload_state.attempts_exhausted
+                from app.core.preview_upload import is_delivery_in_progress
+
+                if is_delivery_in_progress(upload_state.token):
+                    # The worker's video arrived and is being sent: that
+                    # delivery replaces the message and deletes it. A "waiting"
+                    # notice now outlives the video as a stray message.
+                    logger.info(
+                        "Preview job %s finished while its upload is being delivered",
+                        job_id,
+                    )
+                    return PreviewCompletionResult("deferred", target_user_id)
                 if not wait_expired and not attempts_exhausted:
                     await _edit_preview_waiting_for_upload(
                         job_id,
