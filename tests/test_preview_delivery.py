@@ -68,6 +68,9 @@ class _FakeBot:
 class PreviewDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.delivery = _import_delivery_module()
+        # The tests swap in a fake bot; later test files need the real one.
+        original_bot = self.delivery.bot
+        self.addCleanup(setattr, self.delivery, "bot", original_bot)
         self.delivery.preview_state.message_registry.clear()
         self.delivery.notified_jobs.clear()
         self.temp_dir = tempfile.TemporaryDirectory()
