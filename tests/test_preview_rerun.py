@@ -357,6 +357,7 @@ class ScanTests(_DatabaseTestCase):
         farm, and holding the completion back on that account would lose it.
         """
         preview = preview_job(JOB, 1)
+        preview["RenderingChunks"] = 1  # encoding the frames the requeue replaced
         await self._scan([render_job(1, completed_chunks=3), preview])
         await self._scan([render_job(3, date_comp=FIRST_RUN), preview])
 

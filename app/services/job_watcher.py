@@ -95,6 +95,10 @@ _stranded_preview_since: dict[str, float] = {}
 # Renders whose preview was replaced recently, so a replacement that fails the
 # same way is not replaced again in an endless circle.
 _recently_replaced_previews = TTLCache(ttl_seconds=3600, max_size=1000)
+# (render, user) whose preview is being submitted right now. Until Deadline
+# answers there is no preview job to see in the listing, and a requeue in that
+# window wipes the run record too, so without this a second one was queued.
+_presubmits_in_flight: set[tuple[str, int]] = set()
 _error_alert_cache = TTLCache(
     ttl_seconds=_ERROR_ALERT_CACHE_TTL_SECONDS,
     max_size=100000,
@@ -1445,6 +1449,8 @@ async def _run_auto_preview_presubmit(
     """Queue the auto preview as a Pending dependency of the running render."""
     from app.services.preview.runtime import _submit_auto_preview_deadline
 
+    in_flight_key = (job_id, telegram_user_id)
+    _presubmits_in_flight.add(in_flight_key)
     try:
         submitted = await _submit_auto_preview_deadline(
             telegram_user_id,
@@ -1459,6 +1465,8 @@ async def _run_auto_preview_presubmit(
     except Exception as exc:
         logger.error("Auto preview presubmission failed for job %s: %s", job_id, exc)
         submitted = False
+    finally:
+        _presubmits_in_flight.discard(in_flight_key)
 
     if not submitted:
         # Fall back to the completion-time flow: clear the dedupe records so the
@@ -1530,6 +1538,41 @@ def _sources_with_live_previews(jobs: list, telegram_user_id: int) -> set[str]:
         if source_job_id and owner_id == telegram_user_id:
             live.add(str(source_job_id))
     return live
+
+
+def _sources_with_previews_yet_to_run(jobs: list, telegram_user_id: int) -> set[str]:
+    """Renders with a preview job that has not started yet.
+
+    Such a preview reads the render's frames only when it starts, so it covers
+    a completion that comes before then - including one after a requeue, which
+    wipes the run record and would otherwise send a second preview of the same
+    frames. A preview that has started may be encoding the frames the requeue
+    replaced, so it covers nothing new.
+    """
+    from app.services.preview.runtime import _extract_preview_context
+
+    waiting: set[str] = set()
+    for entry in jobs:
+        if not isinstance(entry, dict):
+            continue
+        props = entry.get("Props") or {}
+        if not isinstance(props, dict) or not _is_preview_job(props):
+            continue
+        if entry.get("Stat", 0) not in {1, 2, 6}:
+            continue
+        if _job_chunk_count(entry, "RenderingChunks") or _job_chunk_count(
+            entry, "CompletedChunks"
+        ):
+            continue
+        try:
+            *_, owner_id, _, source_job_id = _extract_preview_context(
+                props, telegram_user_id
+            )
+        except Exception:
+            continue
+        if source_job_id and owner_id == telegram_user_id:
+            waiting.add(str(source_job_id))
+    return waiting
 
 
 async def _strand_check(user: "_WatcherUser", previews: list) -> set[str]:
@@ -1952,6 +1995,9 @@ async def _scan_auto_preview_candidates(users: list[_WatcherUser]) -> int:
 
             scheduled = 0
             live_previews = _sources_with_live_previews(jobs, user.telegram_user_id)
+            previews_yet_to_run = _sources_with_previews_yet_to_run(
+                jobs, user.telegram_user_id
+            )
             for job in jobs:
                 if not isinstance(job, dict):
                     continue
@@ -1981,13 +2027,13 @@ async def _scan_auto_preview_candidates(users: list[_WatcherUser]) -> int:
                         and _presubmit_ready(job, props)
                         and _job_matches_scope(user.auto_scope, user.login, props, job)
                     ):
-                        if job_id in live_previews:
-                            # This render already has a preview on the farm.
-                            # Leave the record untouched: once that preview is
-                            # done and gone, a run still waiting for one is
-                            # picked up on a later pass.
-                            continue
                         auto_key = (job_id, user.telegram_user_id)
+                        if job_id in live_previews or auto_key in _presubmits_in_flight:
+                            # This render already has a preview on the farm,
+                            # or one on its way there. Leave the record
+                            # untouched: once that preview is done and gone, a
+                            # run still waiting for one is picked up later.
+                            continue
                         claim = await _claim_new_run(user.telegram_user_id, job_id)
                         if claim == _CLAIM_KNOWN:
                             continue
@@ -2021,6 +2067,17 @@ async def _scan_auto_preview_candidates(users: list[_WatcherUser]) -> int:
                 if claim == _CLAIM_KNOWN:
                     continue
                 if claim == _CLAIM_UNKNOWN and auto_key in auto_preview_jobs:
+                    continue
+                if job_id in previews_yet_to_run or auto_key in _presubmits_in_flight:
+                    # A preview that has not started yet reads these frames
+                    # when it does; the claim above now records it as the one
+                    # covering this completion. Should it fail to submit, the
+                    # record is dropped and this completion is picked up again.
+                    logger.info(
+                        "Watcher: completion of %s is covered by a preview still to run",
+                        job_id,
+                    )
+                    auto_preview_jobs.add(auto_key)
                     continue
 
                 auto_preview_jobs.add(auto_key)
