@@ -253,41 +253,39 @@ async def _edit_preview_waiting_for_upload(
     target_user_id: int,
     job_name: str,
 ) -> None:
+    """Turn the preview's progress message into "waiting for the upload".
+
+    Only ever an edit. A notice sent as a message of its own outlived the
+    video: the delivery replaces and deletes the progress message, and knew
+    nothing of this one. With no progress message - a silent auto preview -
+    there is nothing to say until the video itself.
+    """
     from app.services.job_state import notified_jobs
 
     if (job_id, target_user_id) in notified_jobs:
+        return
+    stored_message = preview_message_registry.get(job_id)
+    if not stored_message:
         return
     stop_preview_animation(job_id)
     message_text = (
         f"⏳ Preview for {job_name} finished. Waiting for worker upload to arrive..."
     )
-    stored_message = preview_message_registry.get(job_id)
-    if stored_message:
-        chat_id, message_id = stored_message
-        try:
-            await bot.edit_message_text(
-                message_text,
-                chat_id=chat_id,
-                message_id=message_id,
-            )
-            preview_upload_wait_notice_jobs.add(job_id)
-            return
-        except Exception as edit_error:
-            message = str(edit_error).lower()
-            if "message is not modified" in message:
-                preview_upload_wait_notice_jobs.add(job_id)
-                return
+    chat_id, message_id = stored_message
+    try:
+        await bot.edit_message_text(
+            message_text,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    except Exception as edit_error:
+        if "message is not modified" not in str(edit_error).lower():
             logger.debug(
                 "Failed to edit preview upload waiting message for job %s: %s",
                 job_id,
                 edit_error,
             )
-    if job_id in preview_upload_wait_notice_jobs:
-        return
-    if (job_id, target_user_id) in notified_jobs:
-        # The video went out while the edit was failing on its deleted message.
-        return
-    await bot.send_message(target_user_id, message_text)
+            return
     preview_upload_wait_notice_jobs.add(job_id)
 
 
@@ -524,6 +522,38 @@ async def _notify_preview_job_completion(
     return PreviewCompletionResult("delivered", target_user_id)
 
 
+async def _preview_video_already_arrived(job_id: str, target_user_id: int) -> bool:
+    """Whether the worker's video reached the bot before its task failed.
+
+    A worker can upload and then fail on its way out. The video is then being
+    sent, or already in the chat, and "❌ Preview failed" next to it is wrong;
+    the delivery reports for itself if it cannot send it, and deletes the job.
+    """
+    try:
+        from app.core.preview_upload import (
+            STATUS_DELIVERED,
+            finish_delivered_preview,
+            get_preview_upload_state_for_job,
+        )
+
+        state = await get_preview_upload_state_for_job(job_id)
+    except Exception as exc:
+        logger.warning("Failed to inspect preview upload for failed job %s: %s", job_id, exc)
+        return False
+    if state is None:
+        return False
+    if state.status == STATUS_DELIVERED:
+        finish_delivered_preview(state.token, target_user_id, job_id)
+    elif not state.has_received_file:
+        return False
+    logger.info(
+        "Preview job %s failed after its video arrived (upload %s); not reporting it",
+        job_id,
+        state.status,
+    )
+    return True
+
+
 async def _notify_preview_job_failure(
     telegram_user_id: int,
     job: dict,
@@ -543,6 +573,9 @@ async def _notify_preview_job_failure(
         _extra_dict,
         source_job_id,
     ) = _extract_preview_context(props, telegram_user_id)
+
+    if await _preview_video_already_arrived(job_id, target_user_id):
+        return target_user_id
 
     safe_name = html.escape(job_name)
     failure_title = f"❌ Preview for {safe_name} failed."
