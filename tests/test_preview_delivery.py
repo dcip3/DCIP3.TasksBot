@@ -35,9 +35,10 @@ def _import_delivery_module():
 
 
 class _FakeBot:
-    def __init__(self, *, send_video_error=None) -> None:
+    def __init__(self, *, send_video_error=None, send_photo_error=None) -> None:
         self.events = []
         self.send_video_error = send_video_error
+        self.send_photo_error = send_photo_error
         self.next_message_id = 1000
 
     async def edit_message_text(self, text, **kwargs):
@@ -57,7 +58,13 @@ class _FakeBot:
 
     async def send_photo(self, chat_id, photo, **kwargs):
         self.events.append(("photo", chat_id, kwargs.get("caption")))
+        if self.send_photo_error is not None:
+            raise self.send_photo_error
         return SimpleNamespace(message_id=2000)
+
+    async def send_document(self, chat_id, document, **kwargs):
+        self.events.append(("document", chat_id, kwargs.get("caption")))
+        return SimpleNamespace(message_id=2001)
 
     async def delete_message(self, chat_id, message_id):
         self.events.append(("delete", chat_id, message_id))
@@ -185,3 +192,78 @@ class PreviewDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 ("delete", 101, 1001),
             ],
         )
+
+    async def _send_image(self, fake_bot, size: int) -> None:
+        self.delivery.bot = fake_bot
+        png_path = Path(self.temp_dir.name) / "preview.png"
+        png_path.write_bytes(b"x" * size)
+        await self.delivery.send_ready_preview_video(
+            target_user_id=101,
+            preview_job_id=None,
+            job_name="Example",
+            preparation=SimpleNamespace(
+                video_path=png_path,
+                size_mb=size / (1024 * 1024),
+                fallback_message=None,
+            ),
+            caption="caption",
+            delete_job=unittest.mock.AsyncMock(return_value=True),
+        )
+
+    async def test_image_over_the_photo_limit_is_sent_as_a_file(self) -> None:
+        # A 14.6 MB PNG was refused as a photo on every one of ten attempts.
+        fake_bot = _FakeBot()
+        await self._send_image(fake_bot, self.delivery.TELEGRAM_PHOTO_MAX_BYTES + 1)
+
+        self.assertEqual(
+            fake_bot.events,
+            [
+                ("message", 101, 1001, "🎬 Preview for Example is ready."),
+                ("document", 101, "caption"),
+                ("delete", 101, 1001),
+            ],
+        )
+
+    async def test_image_telegram_refuses_as_a_photo_is_sent_as_a_file(self) -> None:
+        from aiogram.exceptions import TelegramBadRequest
+
+        refusal = TelegramBadRequest(
+            method=unittest.mock.Mock(), message="Bad Request: PHOTO_INVALID_DIMENSIONS"
+        )
+        fake_bot = _FakeBot(send_photo_error=refusal)
+        await self._send_image(fake_bot, 3)
+
+        self.assertEqual(
+            fake_bot.events,
+            [
+                ("message", 101, 1001, "🎬 Preview for Example is ready."),
+                ("photo", 101, "caption"),
+                ("document", 101, "caption"),
+                ("delete", 101, 1001),
+            ],
+        )
+
+    async def test_failed_send_takes_back_the_ready_line_it_posted(self) -> None:
+        # Each retry of a failing delivery used to leave one more "is ready".
+        fake_bot = _FakeBot(send_video_error=RuntimeError("telegram failed"))
+        self.delivery.bot = fake_bot
+
+        for _ in range(3):
+            with self.assertRaises(RuntimeError):
+                await self.delivery.send_ready_preview_video(
+                    target_user_id=101,
+                    preview_job_id="preview-job",
+                    job_name="Example",
+                    preparation=SimpleNamespace(
+                        video_path=self.video_path,
+                        size_mb=1.0,
+                        fallback_message=None,
+                    ),
+                    caption="caption",
+                    delete_job=unittest.mock.AsyncMock(return_value=True),
+                )
+
+        posted = [e[2] for e in fake_bot.events if e[0] == "message"]
+        deleted = [e[2] for e in fake_bot.events if e[0] == "delete"]
+        self.assertEqual(len(posted), 3)
+        self.assertEqual(deleted, posted)

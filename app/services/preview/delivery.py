@@ -15,6 +15,7 @@ import logging
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile, InlineKeyboardMarkup
 
 from app.core.bot_core import bot
@@ -28,6 +29,8 @@ from app.services.preview.state import preview_state
 
 logger = logging.getLogger(__name__)
 PREVIEW_IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
+# Telegram refuses a photo over 10 MB; a document may be up to 50 MB.
+TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
 
 
 async def _send_video_with_shape(chat_id: int, video_path: Path, caption: str) -> None:
@@ -69,6 +72,46 @@ async def _send_video_with_shape(chat_id: int, video_path: Path, caption: str) -
         if thumb_path:
             with contextlib.suppress(Exception):
                 thumb_path.unlink()
+
+
+async def _send_image(chat_id: int, image_path: Path, caption: str) -> None:
+    """Send a still preview as a photo, or as a file when Telegram won't take it.
+
+    A full-resolution PNG is easily over the 10 MB photo limit, and Telegram
+    also refuses photos with extreme dimensions. Sent as a document, the image
+    arrives intact - uncompressed, even.
+    """
+    try:
+        size = image_path.stat().st_size
+    except OSError:
+        size = 0
+    if size <= TELEGRAM_PHOTO_MAX_BYTES:
+        try:
+            await bot.send_photo(
+                chat_id,
+                FSInputFile(str(image_path)),
+                caption=caption,
+                parse_mode="HTML",
+            )
+            return
+        except TelegramBadRequest as exc:
+            logger.warning(
+                "Telegram refused %s as a photo (%s); sending it as a file",
+                image_path.name,
+                exc,
+            )
+    else:
+        logger.info(
+            "Preview image %s is %.1f MB, over the photo limit; sending it as a file",
+            image_path.name,
+            size / (1024 * 1024),
+        )
+    await bot.send_document(
+        chat_id,
+        FSInputFile(str(image_path)),
+        caption=caption,
+        parse_mode="HTML",
+    )
 
 
 def is_preview_image_path(path: str | Path) -> bool:
@@ -143,27 +186,30 @@ async def send_ready_preview_video(
     ready_message_id = await _edit_or_send(chat_id, ready_text, message_id=message_id)
     is_image = is_preview_image_path(preparation.video_path)
 
-    if preparation.fallback_message:
-        if preparation.size_mb:
-            logger.warning(
-                "Preview video %s is %.1f MB; sending fallback message",
-                preparation.video_path.name,
-                preparation.size_mb,
+    try:
+        if preparation.fallback_message:
+            if preparation.size_mb:
+                logger.warning(
+                    "Preview video %s is %.1f MB; sending fallback message",
+                    preparation.video_path.name,
+                    preparation.size_mb,
+                )
+            await bot.send_message(
+                chat_id,
+                preparation.fallback_message,
+                parse_mode="HTML",
             )
-        await bot.send_message(
-            chat_id,
-            preparation.fallback_message,
-            parse_mode="HTML",
-        )
-    elif is_image:
-        await bot.send_photo(
-            chat_id,
-            FSInputFile(str(preparation.video_path)),
-            caption=caption,
-            parse_mode="HTML",
-        )
-    else:
-        await _send_video_with_shape(chat_id, preparation.video_path, caption)
+        elif is_image:
+            await _send_image(chat_id, preparation.video_path, caption)
+        else:
+            await _send_video_with_shape(chat_id, preparation.video_path, caption)
+    except Exception:
+        # A "ready" line sent just now goes, or every retry of a failing send
+        # leaves another one in the chat. The progress message we edited stays:
+        # the next attempt edits it again.
+        if ready_message_id is not None and ready_message_id != message_id:
+            await _delete_message(chat_id, ready_message_id)
+        raise
 
     await _delete_message(chat_id, ready_message_id)
 
