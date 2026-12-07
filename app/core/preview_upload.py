@@ -1119,15 +1119,15 @@ async def _deliver_received_upload(token: str) -> None:
         return
 
     payload = state.payload
+    if (
+        payload.preview_job_id
+        and (payload.preview_job_id, payload.telegram_user_id) in notified_jobs
+    ):
+        # Sent already; the record of it is what failed last time.
+        await _record_delivered(token, payload)
+        return
     temp_path = _resolve_upload_temp_path(state)
     if temp_path is None:
-        if (
-            payload.preview_job_id
-            and (payload.preview_job_id, payload.telegram_user_id) in notified_jobs
-        ):
-            # Sent already; the record of it is what failed last time.
-            await _record_delivered(token, payload)
-            return
         await _token_store.mark_delivery_failed(token, "Uploaded preview file is missing")
         await _notify_if_exhausted(token)
         return
@@ -1324,15 +1324,10 @@ async def _deliver_preview(payload: PreviewUploadPayload, temp_path: Path) -> No
         delete_job=_delete,
     )
 
-    for path in {temp_path, preparation.video_path}:
-        try:
-            path.unlink(missing_ok=True)
-        except Exception:
-            pass
-    for folder in {temp_path.parent, preparation.video_path.parent}:
-        try:
-            if folder.name.startswith("upload_"):
-                (folder / _UPLOAD_META_FILENAME).unlink(missing_ok=True)
-                folder.rmdir()
-        except Exception:
-            pass
+    # The upload itself stays until its delivery is on record: the store
+    # removes it then. Deleted here, a restart in between found the record
+    # still pending and the file gone, failed every retry on it, and told the
+    # user a preview already in the chat could not be delivered.
+    if preparation.video_path != temp_path:
+        with contextlib.suppress(Exception):
+            preparation.video_path.unlink(missing_ok=True)

@@ -30,7 +30,10 @@ UPLOAD_PATH = Path("data") / "temp" / f"upload_{TOKEN}" / "preview.mp4"
 
 class UploadTokenLogTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_delivery_logs_only_the_hint(self) -> None:
-        state = SimpleNamespace(payload=object(), attempts_exhausted=False)
+        state = SimpleNamespace(
+            payload=SimpleNamespace(preview_job_id=None, telegram_user_id=7),
+            attempts_exhausted=False,
+        )
         store = mock.Mock(
             mark_delivery_started=mock.AsyncMock(return_value=state),
             mark_delivery_failed=mock.AsyncMock(),
