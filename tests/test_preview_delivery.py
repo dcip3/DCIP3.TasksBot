@@ -210,8 +210,23 @@ class PreviewDeliveryTests(unittest.IsolatedAsyncioTestCase):
             delete_job=unittest.mock.AsyncMock(return_value=True),
         )
 
-    async def test_image_over_the_photo_limit_is_sent_as_a_file(self) -> None:
+    def _fake_jpeg(self, size: int):
+        made = []
+
+        def make_photo_jpeg(image_path, *, quality=2):
+            jpeg = Path(self.temp_dir.name) / f"photo_q{quality}.jpg"
+            jpeg.write_bytes(b"j" * size)
+            made.append(jpeg)
+            return jpeg
+
+        patcher = unittest.mock.patch.object(self.delivery, "make_photo_jpeg", make_photo_jpeg)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return made
+
+    async def test_image_over_the_photo_limit_goes_as_a_jpeg_photo(self) -> None:
         # A 14.6 MB PNG was refused as a photo on every one of ten attempts.
+        made = self._fake_jpeg(2 * 1024 * 1024)
         fake_bot = _FakeBot()
         await self._send_image(fake_bot, self.delivery.TELEGRAM_PHOTO_MAX_BYTES + 1)
 
@@ -219,28 +234,44 @@ class PreviewDeliveryTests(unittest.IsolatedAsyncioTestCase):
             fake_bot.events,
             [
                 ("message", 101, 1001, "🎬 Preview for Example is ready."),
-                ("document", 101, "caption"),
+                ("photo", 101, "caption"),
                 ("delete", 101, 1001),
             ],
         )
+        self.assertEqual(len(made), 1)
+        self.assertFalse(made[0].exists(), "the temporary JPEG is removed")
 
-    async def test_image_telegram_refuses_as_a_photo_is_sent_as_a_file(self) -> None:
+    async def test_image_telegram_refuses_as_a_photo_is_retried_as_a_jpeg(self) -> None:
         from aiogram.exceptions import TelegramBadRequest
 
+        self._fake_jpeg(1024)
         refusal = TelegramBadRequest(
             method=unittest.mock.Mock(), message="Bad Request: PHOTO_INVALID_DIMENSIONS"
         )
-        fake_bot = _FakeBot(send_photo_error=refusal)
+
+        class _RefuseFirstPhoto(_FakeBot):
+            async def send_photo(self, chat_id, photo, **kwargs):
+                self.send_photo_error = refusal if not any(
+                    e[0] == "photo" for e in self.events
+                ) else None
+                return await super().send_photo(chat_id, photo, **kwargs)
+
+        fake_bot = _RefuseFirstPhoto()
         await self._send_image(fake_bot, 3)
 
         self.assertEqual(
-            fake_bot.events,
-            [
-                ("message", 101, 1001, "🎬 Preview for Example is ready."),
-                ("photo", 101, "caption"),
-                ("document", 101, "caption"),
-                ("delete", 101, 1001),
-            ],
+            [e[0] for e in fake_bot.events],
+            ["message", "photo", "photo", "delete"],
+        )
+
+    async def test_image_goes_as_a_file_when_no_jpeg_can_be_made(self) -> None:
+        with unittest.mock.patch.object(self.delivery, "make_photo_jpeg", return_value=None):
+            fake_bot = _FakeBot()
+            await self._send_image(fake_bot, self.delivery.TELEGRAM_PHOTO_MAX_BYTES + 1)
+
+        self.assertEqual(
+            [e[0] for e in fake_bot.events],
+            ["message", "document", "delete"],
         )
 
     async def test_failed_send_takes_back_the_ready_line_it_posted(self) -> None:

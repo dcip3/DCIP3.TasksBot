@@ -21,6 +21,7 @@ from aiogram.types import FSInputFile, InlineKeyboardMarkup
 from app.core.bot_core import bot
 from app.integrations.video_helpers import (
     VideoDeliveryPreparation,
+    make_photo_jpeg,
     make_video_thumbnail,
     probe_video_metadata,
 )
@@ -74,44 +75,62 @@ async def _send_video_with_shape(chat_id: int, video_path: Path, caption: str) -
                 thumb_path.unlink()
 
 
-async def _send_image(chat_id: int, image_path: Path, caption: str) -> None:
-    """Send a still preview as a photo, or as a file when Telegram won't take it.
+async def _send_photo(chat_id: int, path: Path, caption: str) -> bool:
+    """Send `path` as a photo; False when Telegram refuses it as one."""
+    try:
+        await bot.send_photo(
+            chat_id,
+            FSInputFile(str(path)),
+            caption=caption,
+            parse_mode="HTML",
+        )
+        return True
+    except TelegramBadRequest as exc:
+        logger.warning("Telegram refused %s as a photo: %s", path.name, exc)
+        return False
 
-    A full-resolution PNG is easily over the 10 MB photo limit, and Telegram
-    also refuses photos with extreme dimensions. Sent as a document, the image
-    arrives intact - uncompressed, even.
+
+async def _send_image(chat_id: int, image_path: Path, caption: str) -> None:
+    """Send a still preview as a photo, shrunk to a JPEG when it has to be.
+
+    A full-resolution PNG is easily over Telegram's 10 MB photo limit, and
+    Telegram also refuses photos with extreme dimensions. Such an image is
+    re-encoded as a JPEG at the size Telegram displays, which looks the same in
+    the chat. Only if even that is refused does it go as a file.
     """
     try:
         size = image_path.stat().st_size
     except OSError:
         size = 0
-    if size <= TELEGRAM_PHOTO_MAX_BYTES:
-        try:
-            await bot.send_photo(
-                chat_id,
-                FSInputFile(str(image_path)),
-                caption=caption,
-                parse_mode="HTML",
-            )
-            return
-        except TelegramBadRequest as exc:
-            logger.warning(
-                "Telegram refused %s as a photo (%s); sending it as a file",
+    if size <= TELEGRAM_PHOTO_MAX_BYTES and await _send_photo(chat_id, image_path, caption):
+        return
+
+    jpeg_path = None
+    for quality in (2, 5, 10):
+        jpeg_path = await asyncio.to_thread(make_photo_jpeg, image_path, quality=quality)
+        if jpeg_path is None or jpeg_path.stat().st_size <= TELEGRAM_PHOTO_MAX_BYTES:
+            break
+    try:
+        if jpeg_path is not None and jpeg_path.stat().st_size <= TELEGRAM_PHOTO_MAX_BYTES:
+            logger.info(
+                "Preview image %s (%.1f MB) sent as a %.1f MB JPEG photo",
                 image_path.name,
-                exc,
+                size / (1024 * 1024),
+                jpeg_path.stat().st_size / (1024 * 1024),
             )
-    else:
-        logger.info(
-            "Preview image %s is %.1f MB, over the photo limit; sending it as a file",
-            image_path.name,
-            size / (1024 * 1024),
+            if await _send_photo(chat_id, jpeg_path, caption):
+                return
+        logger.warning("Preview image %s goes as a file", image_path.name)
+        await bot.send_document(
+            chat_id,
+            FSInputFile(str(image_path)),
+            caption=caption,
+            parse_mode="HTML",
         )
-    await bot.send_document(
-        chat_id,
-        FSInputFile(str(image_path)),
-        caption=caption,
-        parse_mode="HTML",
-    )
+    finally:
+        if jpeg_path is not None:
+            with contextlib.suppress(Exception):
+                jpeg_path.unlink(missing_ok=True)
 
 
 def is_preview_image_path(path: str | Path) -> bool:

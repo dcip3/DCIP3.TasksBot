@@ -335,6 +335,51 @@ def make_video_thumbnail(video_path: Path) -> Optional[Path]:
     return thumb_path
 
 
+# Telegram shows photos at most 2560px on a side and refuses any over 10 MB.
+TELEGRAM_PHOTO_MAX_SIDE = 2560
+
+
+def make_photo_jpeg(image_path: Path, *, quality: int = 2) -> Optional[Path]:
+    """Re-encode a still preview as a JPEG Telegram accepts as a photo.
+
+    Fits it inside 2560x2560 - the most Telegram displays anyway - so nothing
+    visible is lost, and a 14 MB PNG comes out at a megabyte or two.
+    `quality` is ffmpeg's -q:v: 2 is near-lossless, higher is smaller.
+    """
+    ffmpeg_bin = settings.ffmpeg_path or "ffmpeg"
+    jpeg_path = image_path.parent / f"{image_path.stem}_photo.jpg"
+    side = TELEGRAM_PHOTO_MAX_SIDE
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(image_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease,setsar=1",
+                "-q:v",
+                str(quality),
+                str(jpeg_path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not convert %s to a JPEG photo: %s", image_path.name, type(exc).__name__
+        )
+        with contextlib.suppress(Exception):
+            jpeg_path.unlink(missing_ok=True)
+        return None
+    if not jpeg_path.exists() or jpeg_path.stat().st_size == 0:
+        return None
+    return jpeg_path
+
+
 def cleanup_job_files(job_id: str):
     """
     Clean up temporary files for a specific job.
