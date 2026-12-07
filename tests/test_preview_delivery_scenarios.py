@@ -216,6 +216,11 @@ class _DeliveryHarness(unittest.IsolatedAsyncioTestCase):
         settings.temp_dir = str(root / "temp")
         settings.preview_upload_enabled = True
         Path(settings.temp_dir).mkdir()
+        # As the bot's database is: in WAL mode already. A fresh file switches
+        # on first use, and two connections switching at once collide - a
+        # "database is locked" production never sees.
+        with contextlib.closing(sqlite3.connect(settings.sqlite_db_path)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
 
         self.store = preview_upload.PreviewUploadTokenStore(ttl_seconds=3600)
         patcher = mock.patch.object(preview_upload, "_token_store", self.store)
