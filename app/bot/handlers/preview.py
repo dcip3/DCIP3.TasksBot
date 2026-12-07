@@ -27,9 +27,13 @@ from app.services.preview.render import (
     PreviewSubmissionError,
     create_video_from_job,
 )
+from app.services.job_state import notified_jobs
 from app.services.preview.runtime import (
+    peek_preview_message,
     pop_preview_message,
+    preview_message_registry,
     register_preview_message,
+    stop_preview_animation,
     track_preview_job,
 )
 
@@ -349,6 +353,72 @@ async def preview_after_render_callback(callback_query: CallbackQuery) -> None:
     )
 
 
+async def _hand_message_to_preview(
+    callback_query: CallbackQuery,
+    message: Message,
+    preview_id: str,
+    text: str,
+    keyboard: Optional[InlineKeyboardMarkup],
+    *,
+    animate: bool,
+) -> bool:
+    """Make `message` the preview's progress message, then say it is queued.
+
+    A still renders in seconds, so its photo can arrive before this handler is
+    done. The message is registered before it is edited, so a delivery from
+    then on replaces it; one that came before (or raced the edit) is checked
+    for, and the message withdrawn. Registered only after the edit, as it was,
+    it outlived the photo - "queued", animating, cancel button and all - and a
+    rate-limited edit left "Submitting..." there for good.
+
+    Returns True when Telegram rate-limited the edit (the user was told).
+    """
+    user_id = callback_query.from_user.id
+    ours = (message.chat.id, message.message_id)
+
+    def delivered() -> bool:
+        return (preview_id, user_id) in notified_jobs
+
+    async def withdraw() -> None:
+        with contextlib.suppress(Exception):
+            await message.delete()
+
+    if delivered():
+        await withdraw()
+        return False
+    register_preview_message(preview_id, *ours, animate=False)
+
+    edited, rate_limited = await _try_edit_text(
+        callback_query, message, text, reply_markup=keyboard
+    )
+    if peek_preview_message(preview_id) != ours:
+        # Taken over meanwhile: delivered, cancelled or failed. Whoever took
+        # it saw to the message - unless it was sent without it.
+        if delivered():
+            await withdraw()
+        return rate_limited
+    if edited:
+        if animate:
+            register_preview_message(preview_id, *ours, animate=True)
+        return False
+    if rate_limited:
+        return True
+
+    # The message is gone - deleted by the user. A new one takes its place.
+    sent = await _try_send_message(callback_query, text, reply_markup=keyboard)
+    if peek_preview_message(preview_id) != ours:
+        if sent is not None:
+            with contextlib.suppress(Exception):
+                await sent.delete()
+        return False
+    if sent is None:
+        stop_preview_animation(preview_id)
+        preview_message_registry.pop(preview_id, None)
+        return False
+    register_preview_message(preview_id, sent.chat.id, sent.message_id, animate=animate)
+    return False
+
+
 async def create_new_video_process(
     callback_query: CallbackQuery,
     job_id: str,
@@ -428,26 +498,31 @@ async def create_new_video_process(
             # does for automatic previews, should the farm's plugin not.
             track_preview_job(str(preview_id), callback_query.from_user.id, job_id)
 
-        if progress_msg:
+        queued_text = (
+            "⏳ Preview queued. It starts as soon as the render completes."
+            if waits_for_render
+            else "✅ Preview job queued\n□ □ □"
+        )
+        if progress_msg and preview_id:
+            rate_limited = await _hand_message_to_preview(
+                callback_query,
+                progress_msg,
+                str(preview_id),
+                queued_text,
+                cancel_keyboard,
+                animate=not waits_for_render,
+            )
+            if rate_limited:
+                return
+        elif progress_msg:
             progress_msg, rate_limited = await _set_progress_message(
                 callback_query,
                 progress_msg,
-                (
-                    "⏳ Preview queued. It starts as soon as the render completes."
-                    if waits_for_render
-                    else "✅ Preview job queued\n□ □ □"
-                ),
+                queued_text,
                 reply_markup=cancel_keyboard,
             )
             if rate_limited:
                 return
-            if preview_id and progress_msg:
-                register_preview_message(
-                    preview_id,
-                    progress_msg.chat.id,
-                    progress_msg.message_id,
-                    animate=not waits_for_render,
-                )
         await callback_query.answer(
             "Preview waits for the render to finish." if waits_for_render else "Preview job queued!",
             show_alert=False,

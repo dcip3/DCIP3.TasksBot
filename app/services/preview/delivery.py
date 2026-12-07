@@ -149,6 +149,9 @@ def _pop_message(preview_job_id: Optional[str]) -> Optional[tuple[int, int]]:
     # Silent auto previews are followed without a message; stop following them
     # here too, otherwise the watcher would keep polling a delivered job.
     preview_state.tracked_previews.pop(preview_job_id, None)
+    animation = preview_state.animation_tasks.pop(preview_job_id, None)
+    if animation is not None and not animation.done():
+        animation.cancel()
     return preview_state.message_registry.pop(preview_job_id, None)
 
 
@@ -170,6 +173,10 @@ async def _edit_or_send(
             )
             return message_id
         except Exception as edit_error:
+            if "message is not modified" in str(edit_error).lower():
+                # A retry: the message says "ready" from the last try. Sent
+                # anew instead, the original stayed in the chat for good.
+                return message_id
             logger.warning("Failed to edit preview progress message: %s", edit_error)
     sent_message = await bot.send_message(chat_id, text, reply_markup=reply_markup)
     return getattr(sent_message, "message_id", None)
@@ -233,7 +240,11 @@ async def send_ready_preview_video(
     await _delete_message(chat_id, ready_message_id)
 
     if preview_job_id:
-        _pop_message(preview_job_id)
+        latest = _pop_message(preview_job_id)
+        if latest and latest != stored:
+            # The request's handler attached its progress message while this
+            # was being sent - a preview that took seconds. It goes too.
+            await _delete_message(latest[0], latest[1])
         notified_jobs.add((preview_job_id, target_user_id))
 
     try:
