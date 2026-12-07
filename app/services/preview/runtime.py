@@ -577,6 +577,14 @@ async def _notify_preview_job_failure(
     if await _preview_video_already_arrived(job_id, target_user_id):
         return target_user_id
 
+    try:
+        # Its worker gave up; nothing will be posted with it now.
+        from app.core.preview_upload import drop_preview_upload_for_job
+
+        await drop_preview_upload_for_job(job_id)
+    except Exception as drop_error:
+        logger.warning("Could not withdraw the upload of failed preview %s: %s", job_id, drop_error)
+
     safe_name = html.escape(job_name)
     failure_title = f"❌ Preview for {safe_name} failed."
     stored_message = pop_preview_message(job_id)

@@ -5,6 +5,7 @@ Preview creation and delivery service functions.
 from typing import Optional, List, Dict, Any, Tuple, Union
 from pathlib import Path
 import base64
+import contextlib
 import json
 import logging
 import ntpath
@@ -807,7 +808,15 @@ async def create_video_from_job(
             aux_files=aux_files,
             complete_submission=True,
         )
-    except DeadlineSubmissionError as exc:
+    except BaseException as exc:
+        if upload_token:
+            # No job will ever carry it.
+            from app.core.preview_upload import drop_preview_upload_token
+
+            with contextlib.suppress(Exception):
+                await drop_preview_upload_token(upload_token)
+        if not isinstance(exc, DeadlineSubmissionError):
+            raise
         logger.error("Failed to submit preview job for %s: %s", job_id, exc)
         raise PreviewSubmissionError(
             "Failed to submit the preview job to Deadline. Please try again.",
