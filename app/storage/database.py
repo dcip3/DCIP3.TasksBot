@@ -57,6 +57,10 @@ async def init_db():
         logger.info("Created new SQLite database file at %s", db_path)
 
     tasks_db_conn = await aiosqlite.connect(settings.sqlite_db_path)
+    # Every store switches its connections to WAL; on a new file several
+    # switching at once collide, and all but one fail "database is locked".
+    # Switched here first, before anything else runs, they find it done.
+    await tasks_db_conn.execute("PRAGMA journal_mode=WAL")
 
     # Create user_sessions table for storing session data
     await tasks_db_conn.execute("""
