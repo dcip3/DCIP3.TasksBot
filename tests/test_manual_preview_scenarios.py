@@ -32,7 +32,6 @@ from test_preview_delivery_scenarios import (  # noqa: E402
 )
 
 from app.bot.handlers import preview as handlers  # noqa: E402
-from app.core import preview_upload  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.services.deadline import DeadlineSubmissionError  # noqa: E402
 from app.services.job_state import notified_jobs  # noqa: E402
