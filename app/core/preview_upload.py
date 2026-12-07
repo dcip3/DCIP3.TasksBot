@@ -613,6 +613,36 @@ class PreviewUploadTokenStore:
             await conn.commit()
         self._cleanup_upload_artifacts(token, temp_path)
 
+    async def extend_for_preview_job(self, preview_job_id: str) -> int:
+        """Give a preview still on the farm a full lifetime on its token again.
+
+        Done only once less than half of it is left, so the watcher can call
+        this on every pass without writing every time.
+        """
+        now = int(time.time())
+        async with self._open_db() as conn:
+            await conn.execute("PRAGMA journal_mode=WAL")
+            await self._ensure_schema(conn)
+            cursor = await conn.execute(
+                """
+                UPDATE preview_upload_tokens
+                SET expires_at = ?
+                WHERE preview_job_id = ?
+                  AND status != ?
+                  AND expires_at > ?
+                  AND expires_at < ?
+                """,
+                (
+                    now + self._ttl_seconds,
+                    preview_job_id,
+                    STATUS_DELIVERED,
+                    now,
+                    now + self._ttl_seconds // 2,
+                ),
+            )
+            await conn.commit()
+            return int(cursor.rowcount or 0)
+
     async def drop(self, token: str) -> None:
         async with self._open_db() as conn:
             await conn.execute("PRAGMA journal_mode=WAL")
@@ -761,6 +791,25 @@ async def drop_preview_upload_for_job(preview_job_id: str) -> int:
         await _token_store.drop(state.token)
         dropped += 1
     return dropped
+
+
+async def keep_preview_upload_alive(preview_job_id: str) -> None:
+    """The preview is still on the farm: its upload must still be accepted.
+
+    A token used to expire a fixed time after the preview was submitted. A
+    preview submitted to wait for its render waits as long as the render
+    takes, and a sixteen-hour render outlived the twelve-hour token: the
+    finished video was refused with 403 on every attempt.
+    """
+    if not preview_job_id:
+        return
+    try:
+        extended = await _token_store.extend_for_preview_job(str(preview_job_id))
+    except Exception as exc:
+        logger.warning("Could not extend the upload token of preview %s: %s", preview_job_id, exc)
+        return
+    if extended:
+        logger.info("Upload token of preview %s extended; the preview is still waiting", preview_job_id)
 
 
 async def cleanup_preview_upload_tokens() -> None:

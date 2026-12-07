@@ -1189,6 +1189,11 @@ async def _process_active_preview_job(
     name = str(props.get("Name") or "").split("/")[-1]
     notified_key = (preview_job_id, target_user)
 
+    if stat in (1, 2, 6):
+        from app.core.preview_upload import keep_preview_upload_alive
+
+        await keep_preview_upload_alive(preview_job_id)
+
     if stat == 4:
         if notified_key in notified_jobs:
             return
