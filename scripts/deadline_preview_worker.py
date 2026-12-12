@@ -101,6 +101,120 @@ def _resolve_base_temp_dir(raw_dir: Optional[Union[str, Path]]) -> Path:
     return base_path
 
 
+# Room kept free beyond the frames themselves: the encoder's own files, and
+# whatever else the machine is doing.
+_TEMP_HEADROOM_BYTES = 1024 ** 3
+_FALLBACK_TEMP_FOLDER = "TasksBotPreviewTemp"
+
+
+def _free_bytes(path: Path) -> Optional[int]:
+    try:
+        return shutil.disk_usage(str(path)).free
+    except Exception:
+        return None
+
+
+def _local_fixed_drives() -> List[Path]:
+    """This machine's own fixed disks, without subst drives.
+
+    A subst drive is a folder on another disk - on the farm, Y: is the Dropbox
+    render folder - so writing temporary frames there would sync them.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        mask = kernel32.GetLogicalDrives()
+    except Exception:
+        return []
+    drives: List[Path] = []
+    for index in range(26):
+        if not mask & (1 << index):
+            continue
+        letter = chr(ord("A") + index)
+        root = f"{letter}:\\"
+        try:
+            if kernel32.GetDriveTypeW(root) != 3:  # DRIVE_FIXED
+                continue
+            target = ctypes.create_unicode_buffer(1024)
+            if kernel32.QueryDosDeviceW(f"{letter}:", target, 1024):
+                if target.value.startswith("\\??\\"):
+                    continue  # subst
+        except Exception:
+            continue
+        drives.append(Path(root))
+    return drives
+
+
+def _same_disk(a: Path, b: Path) -> bool:
+    return a.anchor.upper() == b.anchor.upper()
+
+
+def _temp_dir_with_room(base_dir: Path, needed_bytes: int) -> Path:
+    """`base_dir`, or a folder on a local disk that can hold `needed_bytes`.
+
+    XD3's system disk filled up to 1.2 GB while E: had 148 GB free: every
+    preview it took failed writing its frames with "No space left on device",
+    and its replacement failed the same way on the same machine.
+    """
+    wanted = needed_bytes + _TEMP_HEADROOM_BYTES
+    free = _free_bytes(base_dir)
+    if free is None or free >= wanted:
+        return base_dir
+
+    best: Optional[Tuple[int, Path]] = None
+    for drive in _local_fixed_drives():
+        if _same_disk(drive, base_dir):
+            continue
+        drive_free = _free_bytes(drive)
+        if drive_free is not None and (best is None or drive_free > best[0]):
+            best = (drive_free, drive)
+    if best is None or best[0] < wanted:
+        logging.warning(
+            "Only %.1f GB free for preview frames in %s (about %.1f GB needed), "
+            "and no other local disk has more room",
+            free / 1024 ** 3,
+            base_dir,
+            wanted / 1024 ** 3,
+        )
+        return base_dir
+
+    fallback = best[1] / _FALLBACK_TEMP_FOLDER
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        logging.warning("Could not create %s for preview frames: %s", fallback, exc)
+        return base_dir
+    logging.warning(
+        "Only %.1f GB free in %s (about %.1f GB needed for preview frames); "
+        "using %s (%.1f GB free)",
+        free / 1024 ** 3,
+        base_dir,
+        wanted / 1024 ** 3,
+        fallback,
+        best[0] / 1024 ** 3,
+    )
+    return fallback
+
+
+def _estimated_bmp_bytes(frames: List[Path]) -> int:
+    """What the frames take as the 24-bit BMPs the CPU path writes."""
+    if not frames:
+        return 0
+    size = _header_resolution(frames[0])
+    if size:
+        width, height = (int(v) for v in size.split("x"))
+        per_frame = (width * 3 + 3) // 4 * 4 * height + 54
+    else:
+        try:
+            per_frame = max(frames[0].stat().st_size * 3, 64 * 1024 ** 2)
+        except OSError:
+            per_frame = 64 * 1024 ** 2
+    return per_frame * len(frames)
+
+
 def _handle_termination(signum, frame) -> None:  # pragma: no cover - Deadline signal handling
     logging.warning("Received signal %s; cleaning up preview temp folders", signum)
     _cleanup_registered_temp_paths()
@@ -1899,6 +2013,7 @@ def convert_sequence_cpu(
         base_dir = _resolve_base_temp_dir(None)
         base_dir_str = str(base_dir)
 
+    base_dir_str = str(_temp_dir_with_room(Path(base_dir_str), _estimated_bmp_bytes(files)))
     temp_dir_obj = tempfile.TemporaryDirectory(prefix="preview_cpu_", dir=base_dir_str)
     cpu_dir = Path(temp_dir_obj.name)
     _register_temp_path(cpu_dir)
