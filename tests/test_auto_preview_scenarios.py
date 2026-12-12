@@ -513,3 +513,90 @@ class HeldManualPreviewScenarios(AutoPreviewScenarioBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GivingUpOnAFailingPreviewScenarios(AutoPreviewScenarioBase):
+    """A preview that fails, is replaced, and fails again is given up on - once.
+
+    In production the give-up deleted the replacement, the watcher then found
+    it gone, took it for a lost preview and cleared the run's records, and the
+    next scan made a third preview of the same render: it failed the same way
+    and "keeps failing" reached the chat a second time, two minutes on.
+    """
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        job_watcher._recently_replaced_previews.clear()
+        self.addCleanup(job_watcher._recently_replaced_previews.clear)
+        self.notices: list[str] = []
+
+        async def _delete(login, password, job_id):
+            return self.farm.jobs.pop(job_id, None) is not None
+
+        async def _job_info(login, password, job_id):
+            job = self.farm.jobs.get(job_id)
+            return dict(job) if job else None
+
+        async def _send(chat_id, text, **kwargs):
+            self.notices.append(text)
+
+        async def _no_workers(*args, **kwargs):
+            return []
+
+        for patcher in (
+            mock.patch("app.services.deadline.delete_job", new=_delete),
+            mock.patch("app.services.deadline.get_job_info_direct", new=_job_info),
+            mock.patch("app.services.deadline.get_workers_by_credentials", new=_no_workers),
+            mock.patch.object(job_watcher.bot, "send_message", new=_send),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def reconcile(self) -> None:
+        await job_watcher._reconcile_previews(self.user(), await self.farm.list_jobs())
+        await self._settle()
+
+    async def follow_previews(self) -> None:
+        """The active-preview pass, three times: enough to call a job gone."""
+        for _ in range(job_watcher._MISSING_PREVIEW_STRIKES):
+            for preview_id, (owner, _src) in list(preview_state.tracked_previews.items()):
+                await job_watcher._process_active_preview_job(preview_id, self.user())
+        await self._settle()
+
+    async def fail(self, preview_id: str) -> None:
+        self.farm.set_preview(preview_id, Stat=1, Errs=job_watcher._PREVIEW_ERROR_LIMIT)
+        await self.reconcile()
+
+    async def test_given_up_once_and_not_previewed_again(self) -> None:
+        self.farm.render(3, completed=10, date_comp=_stamp(60))
+        await self.scan()
+        self.assertSubmissions(1)
+
+        await self.fail("preview-1")
+        self.assertSubmissions(2)  # one fresh try
+        await self.fail("preview-2")
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("keeps failing", self.notices[0])
+
+        for _ in range(3):
+            await self.follow_previews()
+            await self.scan()
+            await self.reconcile()
+
+        self.assertSubmissions(2)
+        self.assertEqual(len(self.notices), 1, self.notices)
+
+    async def test_given_up_survives_a_restart(self) -> None:
+        self.farm.render(3, completed=10, date_comp=_stamp(60))
+        await self.scan()
+        await self.fail("preview-1")
+        await self.fail("preview-2")
+        self.restart()
+
+        for _ in range(3):
+            await self.follow_previews()
+            await self.scan()
+            await self.reconcile()
+
+        self.assertSubmissions(2)
+        self.assertEqual(len(self.notices), 1, self.notices)

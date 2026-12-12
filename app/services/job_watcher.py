@@ -1103,6 +1103,9 @@ async def _handle_missing_preview_job(preview_job_id: str, user: _WatcherUser) -
             preview_job_id,
         )
         return
+    if await _failure_already_reported(preview_job_id):
+        # Given up on, and the user told: the run is not owed another try.
+        return
 
     auto_preview_jobs.remove((source_job_id, user.telegram_user_id))
     await _unregister_auto_preview_history(user.telegram_user_id, source_job_id)
@@ -1796,6 +1799,16 @@ async def _rescue_failing_preview(
         # preview on its own a couple of errors later (PREVIEW_TASK_ERROR_LIMIT).
         logger.warning("Watcher: could not delete failing preview %s; will retry", preview_id)
         return
+    # The run is settled, not lost. Followed on, the deleted job was found
+    # gone, its run's records were cleared as for a preview deleted by hand,
+    # and the next scan made a third preview of the render - which failed the
+    # same way and sent this notice a second time.
+    from app.services.preview.runtime import untrack_preview_job
+
+    untrack_preview_job(preview_id)
+    pop_preview_message(preview_id)
+    notified_jobs.add((preview_id, owner_id))
+    await _record_failure_reported(preview_id, owner_id)
     name = str(props.get("Name") or "").split("/")[-1].removesuffix(" - Preview")
     with contextlib.suppress(Exception):
         await bot.send_message(
