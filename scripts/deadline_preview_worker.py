@@ -104,7 +104,9 @@ def _resolve_base_temp_dir(raw_dir: Optional[Union[str, Path]]) -> Path:
 # Room kept free beyond the frames themselves: the encoder's own files, and
 # whatever else the machine is doing.
 _TEMP_HEADROOM_BYTES = 1024 ** 3
-_FALLBACK_TEMP_FOLDER = "TasksBotPreviewTemp"
+# On the other disk, the same name as the usual place, under a Temp folder:
+# <drive>:\Temp\PreviewTemp, never loose in the root.
+_FALLBACK_TEMP_FOLDER = Path("Temp") / "PreviewTemp"
 
 
 def _free_bytes(path: Path) -> Optional[int]:
